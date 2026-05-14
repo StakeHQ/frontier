@@ -868,6 +868,21 @@ struct SubstrateStackSubstate<'config> {
 	creates: BTreeSet<H160>,
 	logs: Vec<Log>,
 	parent: Option<Box<SubstrateStackSubstate<'config>>>,
+	/// Per-substate EIP-1153 transient storage. TSTORE writes go into the
+	/// current (innermost) substate's map; TLOAD reads walk the parent chain
+	/// via [`known_transient_storage`] until a value is found. On
+	/// `exit_commit` the child's writes are merged into the parent via
+	/// `BTreeMap::append` (later writes shadow earlier; child wins on key
+	/// collision). On `exit_revert` / `exit_discard` the child substate —
+	/// including its `transient_storage` — is dropped, so the parent's view
+	/// remains exactly as it was before the sub-call.
+	///
+	/// This mirrors the upstream `rust-ethereum/evm` `MemoryStackSubstate`
+	/// pattern (see `executor/stack/memory.rs` at rev `a656db9`, lines
+	/// 120 / 136 / 167 / 257). Frontier previously held `transient_storage`
+	/// as a single flat field on `SubstrateStackState`, which violated
+	/// EIP-1153 because reverted sub-call writes leaked to the parent.
+	transient_storage: BTreeMap<(H160, H256), H256>,
 }
 
 impl<'config> SubstrateStackSubstate<'config> {
@@ -886,6 +901,7 @@ impl<'config> SubstrateStackSubstate<'config> {
 			deletes: BTreeSet::new(),
 			creates: BTreeSet::new(),
 			logs: Vec::new(),
+			transient_storage: BTreeMap::new(),
 		};
 		mem::swap(&mut entering, self);
 
@@ -902,8 +918,31 @@ impl<'config> SubstrateStackSubstate<'config> {
 		self.logs.append(&mut exited.logs);
 		self.deletes.append(&mut exited.deletes);
 		self.creates.append(&mut exited.creates);
+		// EIP-1153 commit-up: a successful sub-call's transient-storage
+		// writes propagate to the parent. `BTreeMap::append` moves all
+		// entries from `exited` into `self`; on key collision, the value
+		// from `exited` (the child) wins. That matches the semantics of
+		// the upstream evm crate's `MemoryStackSubstate::exit_commit`.
+		self.transient_storage.append(&mut exited.transient_storage);
 		sp_io::storage::commit_transaction();
 		Ok(())
+	}
+
+	/// Look up a transient-storage value by walking the substate chain
+	/// from innermost to root. Returns `None` if the slot has never been
+	/// touched at any substate level (the EVM caller treats this as
+	/// `H256::zero()`, matching pre-EIP-1153 zero-default semantics).
+	///
+	/// Mirrors `MemoryStackSubstate::known_transient_storage` in the
+	/// upstream evm crate.
+	pub fn known_transient_storage(&self, address: H160, key: H256) -> Option<H256> {
+		if let Some(value) = self.transient_storage.get(&(address, key)) {
+			Some(*value)
+		} else if let Some(parent) = self.parent.as_ref() {
+			parent.known_transient_storage(address, key)
+		} else {
+			None
+		}
 	}
 
 	pub fn exit_revert(&mut self) -> Result<(), ExitError> {
@@ -988,7 +1027,10 @@ pub struct SubstrateStackState<'vicinity, 'config, T> {
 	vicinity: &'vicinity Vicinity,
 	substate: SubstrateStackSubstate<'config>,
 	original_storage: BTreeMap<(H160, H256), H256>,
-	transient_storage: BTreeMap<(H160, H256), H256>,
+	// EIP-1153 transient storage lives on each `SubstrateStackSubstate`
+	// (per call frame), not as a flat field on the state, so that sub-call
+	// writes correctly drop on REVERT / OOG-discard. See
+	// `SubstrateStackSubstate::transient_storage` for the rollback contract.
 	/// Per-account full storage replacement. When an address is present here, storage
 	/// reads are served exclusively from the per-address map (missing slots return zero)
 	/// instead of the on-chain trie. An entry with an empty inner map represents a full
@@ -1031,10 +1073,10 @@ impl<'vicinity, 'config, T: Config> SubstrateStackState<'vicinity, 'config, T> {
 				creates: BTreeSet::new(),
 				logs: Vec::new(),
 				parent: None,
+				transient_storage: BTreeMap::new(),
 			},
 			_marker: PhantomData,
 			original_storage: BTreeMap::new(),
-			transient_storage: BTreeMap::new(),
 			state_override,
 			state_override_journal: Vec::new(),
 			recorded: Default::default(),
@@ -1180,9 +1222,11 @@ where
 	}
 
 	fn transient_storage(&self, address: H160, index: H256) -> H256 {
-		self.transient_storage
-			.get(&(address, index))
-			.copied()
+		// EIP-1153: walk the substate chain (innermost first). The slot
+		// returns `H256::zero()` when never touched at any frame level,
+		// matching the spec's zero-default semantics.
+		self.substate
+			.known_transient_storage(address, index)
 			.unwrap_or_default()
 	}
 
@@ -1308,7 +1352,13 @@ where
 	}
 
 	fn set_transient_storage(&mut self, address: H160, key: H256, value: H256) {
-		self.transient_storage.insert((address, key), value);
+		// EIP-1153: writes go to the current (innermost) substate. On
+		// `exit_revert` / `exit_discard` the substate is dropped wholesale,
+		// rolling these writes back. On `exit_commit` they merge into the
+		// parent via `BTreeMap::append`.
+		self.substate
+			.transient_storage
+			.insert((address, key), value);
 	}
 
 	fn reset_storage(&mut self, address: H160) {

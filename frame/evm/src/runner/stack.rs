@@ -1305,6 +1305,14 @@ where
 	}
 
 	fn inc_nonce(&mut self, address: H160) -> Result<(), ExitError> {
+		// EIP-2681: an account nonce must never exceed 2^64-1. A CREATE/CREATE2
+		// (or transaction) whose increment would push the nonce past the cap
+		// fails with `MaxNonce` instead of overflowing the runtime nonce type.
+		// `create_inner` propagates this error, so the create exits with no
+		// child contract and the caller's nonce is left unchanged.
+		if self.basic(address).nonce >= U256::from(u64::MAX) {
+			return Err(ExitError::MaxNonce);
+		}
 		let account_id = T::AddressMapping::into_account_id(address);
 		T::AccountProvider::inc_account_nonce(&account_id);
 		Ok(())
